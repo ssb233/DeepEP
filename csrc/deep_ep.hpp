@@ -84,6 +84,12 @@ private:
     int* barrier_signal_ptrs[NUM_MAX_NVL_PEERS] = {nullptr};
     int** barrier_signal_ptrs_gpu = nullptr;
 
+    // Dedicated ping-pong scratch + barrier for 1-barrier compute-stream all_gather_counts
+    static constexpr int kAllGatherMaxElems = 4096;
+    int64_t ag_barrier_byte_offset = 0;
+    int64_t ag_counts_byte_offset = 0;
+    int ag_counts_slot = 0;
+
     // Workspace
     void* workspace = nullptr;
 

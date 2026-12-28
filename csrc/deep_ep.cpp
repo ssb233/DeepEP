@@ -245,8 +245,13 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
     num_device_sms = device_prop.multiProcessorCount;
 
     if (num_nvl_bytes > 0) {
-        const size_t total_nvl_bytes = static_cast<size_t>(
-            num_nvl_bytes + barrier_signal_bytes + buffer_ptr_bytes + barrier_signal_ptr_bytes);
+        const int64_t ag_barrier_bytes = NUM_MAX_NVL_PEERS * static_cast<int64_t>(sizeof(int));
+        const int64_t ag_counts_bytes = 2LL * kAllGatherMaxElems * static_cast<int64_t>(sizeof(int));
+        const int64_t meta_end =
+            num_nvl_bytes + barrier_signal_bytes + buffer_ptr_bytes + barrier_signal_ptr_bytes;
+        ag_barrier_byte_offset = ((meta_end + 127) / 128) * 128;
+        ag_counts_byte_offset = ag_barrier_byte_offset + ((ag_barrier_bytes + 127) / 128) * 128;
+        const size_t total_nvl_bytes = static_cast<size_t>(ag_counts_byte_offset + ag_counts_bytes);
         std::memset(&ipc_handles[nvl_rank], 0, sizeof(NvlMemHandle));
         ipc_handles[nvl_rank].magic = kNvlMemHandleMagic;
 
@@ -305,6 +310,9 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
 
         // No need to synchronize, will do a full device sync during `sync`
         CUDA_CHECK(cudaMemsetAsync(barrier_signal_ptrs[nvl_rank], 0, barrier_signal_bytes, comm_stream));
+        CUDA_CHECK(cudaMemsetAsync(
+            static_cast<uint8_t*>(buffer_ptrs[nvl_rank]) + ag_barrier_byte_offset,
+            0, ag_barrier_bytes, comm_stream));
     }
 
     // Create 32 MiB workspace
@@ -622,6 +630,22 @@ Buffer::all_gather_counts(const torch::Tensor& local_c, const std::optional<torc
     }
 
     auto compute_stream = at::cuda::getCurrentCUDAStream();
+
+    // Ultra-low-latency intranode/MNNVL fast path: 1-barrier dedicated 2-slot ping-pong directly
+    // on compute_stream (zero comm_stream switch, zero CUDA event wait, zero dispatch interference).
+    if (num_ranks > 1 and num_rdma_ranks == 1 and not async and not previous_event.has_value()
+        and num_nvl_bytes > 0 and num_elems <= kAllGatherMaxElems) {
+        const int64_t slot_byte_offset =
+            ag_counts_byte_offset +
+            static_cast<int64_t>(ag_counts_slot) * kAllGatherMaxElems * static_cast<int64_t>(sizeof(int));
+        ag_counts_slot ^= 1;
+        intranode::all_gather_counts_fast(
+            local_c.data_ptr<int>(), out.data_ptr<int>(), num_elems,
+            slot_byte_offset, ag_barrier_byte_offset,
+            buffer_ptrs_gpu, rank, num_ranks, compute_stream);
+        return {out, std::nullopt};
+    }
+
     if (previous_event.has_value()) {
         stream_wait(comm_stream, previous_event.value());
     } else {

@@ -57,6 +57,10 @@ void all_gather_counts(const int* local_c, int* out_gathered, int num_elems,
                        void** buffer_ptrs, int** barrier_signal_ptrs,
                        int rank, int num_ranks, cudaStream_t stream);
 
+void all_gather_counts_fast(const int* local_c, int* out_gathered, int num_elems,
+                            int64_t slot_byte_offset, int64_t ag_barrier_byte_offset,
+                            void** buffer_ptrs, int rank, int num_ranks, cudaStream_t stream);
+
 void dispatch(void* recv_x, float* recv_x_scales, int* recv_src_idx, int64_t* recv_topk_idx, float* recv_topk_weights, int* recv_channel_offset,
               int* send_head, const void* x, const float* x_scales, const int64_t* topk_idx, const float* topk_weights,
               const bool* is_token_in_rank, const int* channel_prefix_matrix,

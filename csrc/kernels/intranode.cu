@@ -208,6 +208,68 @@ void all_gather_counts(const int* local_c, int* out_gathered, int num_elems,
 #undef ALL_GATHER_COUNTS_LAUNCH_CASE
 }
 
+template<int kNumRanks>
+__global__ void
+all_gather_counts_fast(const int* local_c, int* out_gathered, int num_elems,
+                       int64_t slot_byte_offset, int64_t ag_barrier_byte_offset,
+                       void** buffer_ptrs, int rank) {
+    auto thread_id = static_cast<int>(threadIdx.x), num_threads = static_cast<int>(blockDim.x);
+
+    // 1. Write local counts directly to dedicated ping-pong slot (disjoint from dispatch/combine)
+    auto local_buf = reinterpret_cast<int*>(static_cast<uint8_t*>(buffer_ptrs[rank]) + slot_byte_offset);
+    for (int e = thread_id; e < num_elems; e += num_threads)
+        st_relaxed_sys_global(local_buf + e, local_c[e]);
+
+    // 2. Single dedicated monotonic NVLink/MNNVL barrier (replaces 3 barriers)
+    memory_fence();
+    __syncthreads();
+    auto my_sig = reinterpret_cast<int*>(static_cast<uint8_t*>(buffer_ptrs[rank]) + ag_barrier_byte_offset);
+    if (thread_id < kNumRanks) {
+        auto peer_sig = reinterpret_cast<int*>(static_cast<uint8_t*>(buffer_ptrs[thread_id]) + ag_barrier_byte_offset);
+        atomicAdd_system(my_sig + thread_id, FINISHED_SUM_TAG);
+        atomicSub_system(peer_sig + rank, FINISHED_SUM_TAG);
+    }
+    auto start_time = clock64();
+    while (true) {
+        auto value = thread_id < kNumRanks ? ld_volatile_global(my_sig + thread_id) : 0;
+        if (__all_sync(0xffffffff, value <= 0))
+            break;
+        if (clock64() - start_time > NUM_TIMEOUT_CYCLES and thread_id < kNumRanks) {
+            printf("DeepEP all_gather_counts_fast timeout: rank=%d thread=%d value=%d\n", rank, thread_id, value);
+            trap();
+        }
+    }
+    if (thread_id == 0)
+        memory_fence();
+    __syncthreads();
+
+    // 3. Volatile read from all peers' ping-pong slots (bypasses L1 for MNNVL Fabric coherence)
+    #pragma unroll
+    for (int src = 0; src < kNumRanks; ++ src) {
+        auto src_buf = reinterpret_cast<const int*>(static_cast<const uint8_t*>(buffer_ptrs[src]) + slot_byte_offset);
+        for (int e = thread_id; e < num_elems; e += num_threads)
+            out_gathered[src * num_elems + e] = ld_volatile_global(src_buf + e);
+    }
+}
+
+void all_gather_counts_fast(const int* local_c, int* out_gathered, int num_elems,
+                            int64_t slot_byte_offset, int64_t ag_barrier_byte_offset,
+                            void** buffer_ptrs, int rank, int num_ranks, cudaStream_t stream) {
+#define ALL_GATHER_COUNTS_FAST_LAUNCH_CASE(ranks) \
+    LAUNCH_KERNEL(&cfg, all_gather_counts_fast<ranks>, \
+        local_c, out_gathered, num_elems, slot_byte_offset, ag_barrier_byte_offset, \
+        buffer_ptrs, rank); \
+    break
+
+    constexpr int kNumThreads = 128;
+    EP_HOST_ASSERT(num_elems > 0);
+    EP_HOST_ASSERT(num_ranks <= 32);
+
+    SETUP_LAUNCH_CONFIG(1, kNumThreads, stream);
+    SWITCH_RANKS(ALL_GATHER_COUNTS_FAST_LAUNCH_CASE);
+#undef ALL_GATHER_COUNTS_FAST_LAUNCH_CASE
+}
+
 template <int kNumRanks, int kNumThreads, int kNumTMABytesPerWarp>
 __global__ void __launch_bounds__(kNumThreads, 1)
 dispatch(int4* recv_x, float* recv_x_scales, int* recv_src_idx, int64_t* recv_topk_idx, float* recv_topk_weights, int* recv_channel_offset,
