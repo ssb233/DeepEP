@@ -301,6 +301,19 @@ class Buffer:
                                              async_finish, allocate_on_comm_stream)
         return num_tokens_per_rank, num_tokens_per_rdma_rank, num_tokens_per_expert, is_token_in_rank, EventOverlap(event)
 
+    def all_gather_counts(self, local_c: torch.Tensor,
+                          out_gathered: Optional[torch.Tensor] = None,
+                          previous_event: Optional[EventOverlap] = None,
+                          async_finish: bool = False) -> Tuple[torch.Tensor, EventOverlap]:
+        """
+        All-gather 1D int32 counts across all ranks in the EP group using GPU-native
+        NVLink P2P (intranode) or 2-level NVLink->IBGDA->NVLink (internode).
+        """
+        out_gathered, event = self.runtime.all_gather_counts(
+            local_c, out_gathered, getattr(previous_event, 'event', None), async_finish
+        )
+        return out_gathered, EventOverlap(event)
+
     # noinspection PyTypeChecker
     def dispatch(self, x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
                  handle: Optional[Tuple] = None,

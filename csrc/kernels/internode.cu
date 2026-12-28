@@ -347,6 +347,124 @@ void notify_dispatch(const int* num_tokens_per_rank, int* moe_recv_counter_mappe
 #undef NOTIFY_DISPATCH_LAUNCH_CASE
 }
 
+template <bool kLowLatencyMode, int kNumRDMARanks>
+__global__ void
+all_gather_counts(const int* local_c, int* out_gathered, int num_elems,
+                  void* rdma_buffer_ptr, void** buffer_ptrs, int** barrier_signal_ptrs,
+                  int rank, const nvshmem_team_t rdma_team) {
+    auto thread_id = static_cast<int>(threadIdx.x), warp_id = thread_id / 32, lane_id = get_lane_id();
+    auto num_threads = static_cast<int>(blockDim.x), num_warps = num_threads / 32;
+    auto rdma_rank = rank / NUM_MAX_NVL_PEERS, nvl_rank = rank % NUM_MAX_NVL_PEERS;
+
+    EP_DEVICE_ASSERT(num_warps == 8);
+    EP_DEVICE_ASSERT(kNumRDMARanks <= num_threads);
+
+    // 1. Quiesce inflight IBGDA WRs and synchronize RDMA & NVLink peers
+    auto qps_per_rdma_rank = ibgda_get_state()->num_rc_per_pe * ibgda_get_state()->num_devices_initialized;
+    for (int i = thread_id; i < qps_per_rdma_rank * (kNumRDMARanks - 1); i += num_threads) {
+        auto dst_rdma_rank = (i / qps_per_rdma_rank + rdma_rank + 1) % kNumRDMARanks;
+        auto qp_id = i % qps_per_rdma_rank;
+        nvshmemi_ibgda_quiet(translate_dst_rdma_rank<kLowLatencyMode>(dst_rdma_rank, nvl_rank), qp_id);
+    }
+    __syncthreads();
+
+    if (thread_id == 32)
+        nvshmem_sync_with_same_gpu_idx<kLowLatencyMode>(rdma_team);
+    __syncthreads();
+    barrier_block<NUM_MAX_NVL_PEERS, true>(barrier_signal_ptrs, nvl_rank);
+
+    // 2. Copy local_c[0..num_elems-1] into symmetric RDMA send buffers
+    auto rdma_sym = SymBuffer<int>(rdma_buffer_ptr, num_elems, kNumRDMARanks);
+    for (int r = 0; r < kNumRDMARanks; ++ r) {
+        auto dst = rdma_sym.send_buffer(r);
+        for (int e = thread_id; e < num_elems; e += num_threads)
+            dst[e] = local_c[e];
+    }
+    __syncthreads();
+
+    // 3. Issue warp-level IBGDA RDMA PUTs to all RDMA peers sharing nvl_rank
+    for (int i = warp_id; i < kNumRDMARanks; i += num_warps) {
+        if (i != rdma_rank) {
+            nvshmemi_ibgda_put_nbi_warp<true>(
+                reinterpret_cast<uint64_t>(rdma_sym.recv_buffer(rdma_rank)),
+                reinterpret_cast<uint64_t>(rdma_sym.send_buffer(i)),
+                static_cast<size_t>(num_elems) * sizeof(int),
+                translate_dst_rdma_rank<kLowLatencyMode>(i, nvl_rank),
+                0, lane_id, 0);
+        } else {
+            auto dst = rdma_sym.recv_buffer(rdma_rank);
+            auto src = rdma_sym.send_buffer(i);
+            for (int e = lane_id; e < num_elems; e += 32)
+                st_na_global(dst + e, ld_volatile_global(src + e));
+        }
+    }
+    __syncthreads();
+
+    // 4. Quiesce IBGDA PUTs and synchronize across RDMA peers
+    for (int i = thread_id; i < kNumRDMARanks; i += num_threads) {
+        if (i != rdma_rank)
+            nvshmemi_ibgda_quiet(translate_dst_rdma_rank<kLowLatencyMode>(i, nvl_rank), 0);
+    }
+    __syncthreads();
+
+    if (thread_id == 0)
+        nvshmem_sync_with_same_gpu_idx<kLowLatencyMode>(rdma_team);
+    __syncthreads();
+
+    // 5. Copy RDMA-gathered counts into local NVLink IPC buffer and barrier
+    auto nvl_local_buf = static_cast<int*>(buffer_ptrs[nvl_rank]);
+    for (int r = 0; r < kNumRDMARanks; ++ r) {
+        auto src = rdma_sym.recv_buffer(r);
+        auto dst = nvl_local_buf + r * num_elems;
+        for (int e = thread_id; e < num_elems; e += num_threads)
+            dst[e] = src[e];
+    }
+    barrier_block<NUM_MAX_NVL_PEERS>(barrier_signal_ptrs, nvl_rank);
+
+    // 6. Assemble out_gathered[G, num_elems] from all NVLink peers
+    constexpr int num_ranks = kNumRDMARanks * NUM_MAX_NVL_PEERS;
+    for (int g = 0; g < num_ranks; ++ g) {
+        int src_rdma = g / NUM_MAX_NVL_PEERS;
+        int src_nvl = g % NUM_MAX_NVL_PEERS;
+        auto src_buf = static_cast<const int*>(buffer_ptrs[src_nvl]) + src_rdma * num_elems;
+        for (int e = thread_id; e < num_elems; e += num_threads)
+            out_gathered[g * num_elems + e] = src_buf[e];
+    }
+
+    // 7. Trailing NVLink + RDMA synchronization before releasing buffers
+    __syncthreads();
+    barrier_block<NUM_MAX_NVL_PEERS, true>(barrier_signal_ptrs, nvl_rank);
+    __syncthreads();
+    if (thread_id == 32)
+        nvshmem_sync_with_same_gpu_idx<kLowLatencyMode>(rdma_team);
+    __syncthreads();
+}
+
+void all_gather_counts(const int* local_c, int* out_gathered, int num_elems,
+                       void* rdma_buffer_ptr, void** buffer_ptrs, int** barrier_signal_ptrs,
+                       int rank, int num_ranks, cudaStream_t stream,
+                       int64_t num_rdma_bytes, int64_t num_nvl_bytes, bool low_latency_mode) {
+#define ALL_GATHER_COUNTS_LAUNCH_CASE(num_rdma_ranks) { \
+    auto all_gather_func = low_latency_mode ? \
+        all_gather_counts<true, num_rdma_ranks> : all_gather_counts<false, num_rdma_ranks>; \
+    LAUNCH_KERNEL(&cfg, all_gather_func, \
+                  local_c, out_gathered, num_elems, \
+                  rdma_buffer_ptr, buffer_ptrs, barrier_signal_ptrs, rank, cpu_rdma_team); } break
+
+    constexpr int kNumThreads = 256;
+    const auto num_rdma_ranks = num_ranks / NUM_MAX_NVL_PEERS;
+    EP_HOST_ASSERT(num_elems > 0);
+    EP_HOST_ASSERT(num_ranks % NUM_MAX_NVL_PEERS == 0 and num_rdma_ranks >= 2);
+    EP_HOST_ASSERT(2LL * num_rdma_ranks * num_elems * static_cast<int64_t>(sizeof(int)) <= num_rdma_bytes);
+    EP_HOST_ASSERT(static_cast<int64_t>(num_rdma_ranks) * num_elems * static_cast<int64_t>(sizeof(int)) <= num_nvl_bytes);
+    EP_HOST_ASSERT(num_rdma_bytes < std::numeric_limits<int>::max());
+    EP_HOST_ASSERT(num_nvl_bytes < std::numeric_limits<int>::max());
+
+    SETUP_LAUNCH_CONFIG(1, kNumThreads, stream);
+    SWITCH_RDMA_RANKS(ALL_GATHER_COUNTS_LAUNCH_CASE);
+#undef ALL_GATHER_COUNTS_LAUNCH_CASE
+}
+
 // At most 8 RDMA ranks to be sent
 constexpr int get_num_topk_rdma_ranks(int num_rdma_ranks) {
     return num_rdma_ranks < 8 ? num_rdma_ranks : 8;

@@ -302,6 +302,67 @@ Buffer::get_dispatch_layout(const torch::Tensor& topk_idx, int num_experts,
     return {num_tokens_per_rank, num_tokens_per_rdma_rank, num_tokens_per_expert, is_token_in_rank, event};
 }
 
+std::tuple<torch::Tensor, std::optional<EventHandle>>
+Buffer::all_gather_counts(const torch::Tensor& local_c, const std::optional<torch::Tensor>& out_gathered,
+                          std::optional<EventHandle>& previous_event, bool async) {
+    EP_HOST_ASSERT(is_available());
+    EP_HOST_ASSERT(not low_latency_mode);
+    EP_HOST_ASSERT(local_c.is_cuda() and local_c.dim() == 1 and local_c.is_contiguous() and local_c.scalar_type() == torch::kInt32);
+    const auto num_elems = static_cast<int>(local_c.size(0));
+    EP_HOST_ASSERT(num_elems > 0);
+
+    torch::Tensor out;
+    if (out_gathered.has_value()) {
+        EP_HOST_ASSERT(out_gathered->is_cuda() and out_gathered->dim() == 2 and out_gathered->is_contiguous() and out_gathered->scalar_type() == torch::kInt32);
+        EP_HOST_ASSERT(out_gathered->size(0) == num_ranks and out_gathered->size(1) == num_elems);
+        out = out_gathered.value();
+    } else {
+        out = torch::empty({num_ranks, num_elems}, local_c.options());
+    }
+
+    auto compute_stream = at::cuda::getCurrentCUDAStream();
+    if (previous_event.has_value()) {
+        stream_wait(comm_stream, previous_event.value());
+    } else {
+        stream_wait(comm_stream, compute_stream);
+    }
+
+    if (num_ranks == 1) {
+        at::cuda::setCurrentCUDAStream(comm_stream);
+        out.copy_(local_c.unsqueeze(0));
+        at::cuda::setCurrentCUDAStream(compute_stream);
+    } else if (num_rdma_ranks > 1) {
+#ifndef DISABLE_NVSHMEM
+        EP_HOST_ASSERT(num_nvl_bytes > 0 and num_rdma_bytes > 0);
+        EP_HOST_ASSERT(static_cast<int64_t>(num_rdma_ranks) * num_elems * static_cast<int64_t>(sizeof(int)) <= num_nvl_bytes);
+        EP_HOST_ASSERT(2LL * num_rdma_ranks * num_elems * static_cast<int64_t>(sizeof(int)) <= num_rdma_bytes);
+        internode::all_gather_counts(local_c.data_ptr<int>(), out.data_ptr<int>(), num_elems,
+                                     rdma_buffer_ptr, buffer_ptrs_gpu, barrier_signal_ptrs_gpu,
+                                     rank, num_ranks, comm_stream,
+                                     num_rdma_bytes, num_nvl_bytes, low_latency_mode);
+#else
+        EP_HOST_ASSERT(false and "NVSHMEM is disabled during compilation");
+#endif
+    } else {
+        EP_HOST_ASSERT(num_nvl_bytes > 0);
+        EP_HOST_ASSERT(static_cast<int64_t>(num_elems) * static_cast<int64_t>(sizeof(int)) <= num_nvl_bytes);
+        intranode::all_gather_counts(local_c.data_ptr<int>(), out.data_ptr<int>(), num_elems,
+                                     buffer_ptrs_gpu, barrier_signal_ptrs_gpu,
+                                     rank, num_ranks, comm_stream);
+    }
+
+    std::optional<EventHandle> event;
+    if (async) {
+        event = EventHandle(comm_stream);
+        local_c.record_stream(comm_stream);
+        out.record_stream(comm_stream);
+    } else {
+        stream_wait(compute_stream, comm_stream);
+    }
+
+    return {out, event};
+}
+
 std::tuple<torch::Tensor, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::optional<torch::Tensor>, std::vector<int>, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, std::optional<EventHandle>>
 Buffer::intranode_dispatch(const torch::Tensor& x, const std::optional<torch::Tensor>& x_scales,
                            const std::optional<torch::Tensor>& topk_idx, const std::optional<torch::Tensor>& topk_weights,
@@ -1369,6 +1430,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("sync", &deep_ep::Buffer::sync)
         .def("destroy", &deep_ep::Buffer::destroy)
         .def("get_dispatch_layout", &deep_ep::Buffer::get_dispatch_layout)
+        .def("all_gather_counts", &deep_ep::Buffer::all_gather_counts)
         .def("intranode_dispatch", &deep_ep::Buffer::intranode_dispatch)
         .def("intranode_combine", &deep_ep::Buffer::intranode_combine)
         .def("internode_dispatch", &deep_ep::Buffer::internode_dispatch)

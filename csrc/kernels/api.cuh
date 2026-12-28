@@ -53,6 +53,10 @@ void cached_notify_dispatch(const int* rank_prefix_matrix, int num_memset_int,
                             void** buffer_ptrs, int** barrier_signal_ptrs, int rank, int num_ranks,
                             cudaStream_t stream);
 
+void all_gather_counts(const int* local_c, int* out_gathered, int num_elems,
+                       void** buffer_ptrs, int** barrier_signal_ptrs,
+                       int rank, int num_ranks, cudaStream_t stream);
+
 void dispatch(void* recv_x, float* recv_x_scales, int* recv_src_idx, int64_t* recv_topk_idx, float* recv_topk_weights, int* recv_channel_offset,
               int* send_head, const void* x, const float* x_scales, const int64_t* topk_idx, const float* topk_weights,
               const bool* is_token_in_rank, const int* channel_prefix_matrix,
@@ -94,6 +98,11 @@ void notify_dispatch(const int* num_tokens_per_rank, int* moe_recv_counter_mappe
                      int** barrier_signal_ptrs, int rank,
                      cudaStream_t stream, int64_t num_rdma_bytes, int64_t num_nvl_bytes,
                      bool low_latency_mode);
+
+void all_gather_counts(const int* local_c, int* out_gathered, int num_elems,
+                       void* rdma_buffer_ptr, void** buffer_ptrs, int** barrier_signal_ptrs,
+                       int rank, int num_ranks, cudaStream_t stream,
+                       int64_t num_rdma_bytes, int64_t num_nvl_bytes, bool low_latency_mode);
 
 void dispatch(void* recv_x, float* recv_x_scales, int64_t* recv_topk_idx, float* recv_topk_weights, void* recv_src_meta,
               const void* x, const float* x_scales, const int64_t* topk_idx, const float* topk_weights,

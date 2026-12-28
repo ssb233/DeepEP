@@ -161,6 +161,53 @@ void cached_notify_dispatch(const int* rank_prefix_matrix, int num_memset_int,
 #undef CACHED_NOTIFY_DISPATCH_LAUNCH_CASE
 }
 
+template<int kNumRanks>
+__global__ void
+all_gather_counts(const int* local_c, int* out_gathered, int num_elems,
+                  void** buffer_ptrs, int** barrier_signal_ptrs, int rank) {
+    auto thread_id = static_cast<int>(threadIdx.x), num_threads = static_cast<int>(blockDim.x);
+
+    // Barrier before writing into local NVLink IPC buffer
+    barrier_block<kNumRanks, true>(barrier_signal_ptrs, rank);
+
+    // Strided write of local counts into this rank's NVLink IPC buffer
+    auto local_buf = static_cast<int*>(buffer_ptrs[rank]);
+    for (int e = thread_id; e < num_elems; e += num_threads)
+        local_buf[e] = local_c[e];
+
+    // Wait for all ranks to finish writing
+    barrier_block<kNumRanks>(barrier_signal_ptrs, rank);
+
+    // Strided read from all ranks' NVLink IPC buffers into out_gathered[kNumRanks, num_elems]
+    #pragma unroll
+    for (int src = 0; src < kNumRanks; ++ src) {
+        auto src_buf = static_cast<const int*>(buffer_ptrs[src]);
+        for (int e = thread_id; e < num_elems; e += num_threads)
+            out_gathered[src * num_elems + e] = src_buf[e];
+    }
+
+    // Trailing barrier before returning buffer ownership to subsequent kernels
+    __syncthreads();
+    barrier_block<kNumRanks, true>(barrier_signal_ptrs, rank);
+}
+
+void all_gather_counts(const int* local_c, int* out_gathered, int num_elems,
+                       void** buffer_ptrs, int** barrier_signal_ptrs,
+                       int rank, int num_ranks, cudaStream_t stream) {
+#define ALL_GATHER_COUNTS_LAUNCH_CASE(ranks) \
+    LAUNCH_KERNEL(&cfg, all_gather_counts<ranks>, \
+        local_c, out_gathered, num_elems, buffer_ptrs, barrier_signal_ptrs, rank); \
+    break
+
+    constexpr int kNumThreads = 256;
+    EP_HOST_ASSERT(num_elems > 0);
+    EP_HOST_ASSERT(num_ranks <= kNumThreads);
+
+    SETUP_LAUNCH_CONFIG(1, kNumThreads, stream);
+    SWITCH_RANKS(ALL_GATHER_COUNTS_LAUNCH_CASE);
+#undef ALL_GATHER_COUNTS_LAUNCH_CASE
+}
+
 template <int kNumRanks, int kNumThreads, int kNumTMABytesPerWarp>
 __global__ void __launch_bounds__(kNumThreads, 1)
 dispatch(int4* recv_x, float* recv_x_scales, int* recv_src_idx, int64_t* recv_topk_idx, float* recv_topk_weights, int* recv_channel_offset,
