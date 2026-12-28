@@ -170,20 +170,20 @@ all_gather_counts(const int* local_c, int* out_gathered, int num_elems,
     // Barrier before writing into local NVLink IPC buffer
     barrier_block<kNumRanks, true>(barrier_signal_ptrs, rank);
 
-    // Strided write of local counts into this rank's NVLink IPC buffer
+    // Strided write of local counts into this rank's NVLink IPC / MNNVL fabric buffer
     auto local_buf = static_cast<int*>(buffer_ptrs[rank]);
     for (int e = thread_id; e < num_elems; e += num_threads)
-        local_buf[e] = local_c[e];
+        st_relaxed_sys_global(local_buf + e, local_c[e]);
 
-    // Wait for all ranks to finish writing
+    // Wait for all ranks to finish writing (includes fence.acq_rel.sys + __syncthreads())
     barrier_block<kNumRanks>(barrier_signal_ptrs, rank);
 
-    // Strided read from all ranks' NVLink IPC buffers into out_gathered[kNumRanks, num_elems]
+    // Strided read from all ranks' NVLink IPC / MNNVL fabric buffers (bypass L1 cache via volatile load)
     #pragma unroll
     for (int src = 0; src < kNumRanks; ++ src) {
         auto src_buf = static_cast<const int*>(buffer_ptrs[src]);
         for (int e = thread_id; e < num_elems; e += num_threads)
-            out_gathered[src * num_elems + e] = src_buf[e];
+            out_gathered[src * num_elems + e] = ld_volatile_global(src_buf + e);
     }
 
     // Trailing barrier before returning buffer ownership to subsequent kernels

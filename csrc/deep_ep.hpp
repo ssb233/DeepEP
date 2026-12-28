@@ -5,6 +5,8 @@
 #undef NDEBUG
 #endif
 
+#include <cstdint>
+#include <cuda.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/pytypes.h>
 #include <torch/types.h>
@@ -21,6 +23,21 @@
 #endif
 
 namespace deep_ep {
+
+constexpr uint32_t kNvlMemHandleMagic = 0x44455046u;
+
+struct NvlMemHandle {
+    uint32_t magic;
+    uint32_t is_fabric;
+    uint64_t alloc_bytes;
+    union {
+        cudaIpcMemHandle_t cuda_ipc;
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 12030)
+        CUmemFabricHandle cu_fabric;
+#endif
+        char raw[CUDA_IPC_HANDLE_SIZE];
+    } data;
+};
 
 struct Buffer {
     EP_STATIC_ASSERT(NUM_MAX_NVL_PEERS == 8, "The number of maximum NVLink peers must be 8");
@@ -44,7 +61,13 @@ private:
     int num_device_sms;
     int rank, rdma_rank, nvl_rank;
     int num_ranks, num_rdma_ranks, num_nvl_ranks;
-    cudaIpcMemHandle_t ipc_handles[NUM_MAX_NVL_PEERS];
+    NvlMemHandle ipc_handles[NUM_MAX_NVL_PEERS] = {};
+    bool use_fabric_mem = false;
+    bool peer_is_fabric[NUM_MAX_NVL_PEERS] = {false};
+    size_t fabric_alloc_bytes[NUM_MAX_NVL_PEERS] = {0};
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 12030)
+    CUmemGenericAllocationHandle fabric_alloc_handles[NUM_MAX_NVL_PEERS] = {};
+#endif
 
     // Stream for communication
     at::cuda::CUDAStream comm_stream;
@@ -84,6 +107,8 @@ public:
     bool is_available() const;
 
     bool is_internode_available() const;
+
+    bool is_fabric_mem_enabled() const;
 
     int get_num_rdma_ranks() const;
 

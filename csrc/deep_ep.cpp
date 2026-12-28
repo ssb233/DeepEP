@@ -1,7 +1,10 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDADataType.h>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <cuda_runtime.h>
+#include <dlfcn.h>
 #include <memory>
 #include <pybind11/functional.h>
 #include <torch/python.h>
@@ -11,6 +14,203 @@
 #include "kernels/configs.cuh"
 
 namespace deep_ep {
+
+namespace {
+
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 12030)
+struct CudaDriverAPI {
+    void* lib = nullptr;
+    bool ready = false;
+
+    decltype(&cuGetErrorString) p_cuGetErrorString = nullptr;
+    decltype(&cuCtxGetDevice) p_cuCtxGetDevice = nullptr;
+    decltype(&cuDeviceGet) p_cuDeviceGet = nullptr;
+    decltype(&cuDeviceGetAttribute) p_cuDeviceGetAttribute = nullptr;
+    decltype(&cuMemGetAllocationGranularity) p_cuMemGetAllocationGranularity = nullptr;
+    decltype(&cuMemCreate) p_cuMemCreate = nullptr;
+    decltype(&cuMemRelease) p_cuMemRelease = nullptr;
+    decltype(&cuMemAddressReserve) p_cuMemAddressReserve = nullptr;
+    decltype(&cuMemAddressFree) p_cuMemAddressFree = nullptr;
+    decltype(&cuMemMap) p_cuMemMap = nullptr;
+    decltype(&cuMemUnmap) p_cuMemUnmap = nullptr;
+    decltype(&cuMemSetAccess) p_cuMemSetAccess = nullptr;
+    decltype(&cuMemExportToShareableHandle) p_cuMemExportToShareableHandle = nullptr;
+    decltype(&cuMemImportFromShareableHandle) p_cuMemImportFromShareableHandle = nullptr;
+
+    CudaDriverAPI() {
+        lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (lib == nullptr)
+            return;
+        p_cuGetErrorString = reinterpret_cast<decltype(p_cuGetErrorString)>(dlsym(lib, "cuGetErrorString"));
+        p_cuCtxGetDevice = reinterpret_cast<decltype(p_cuCtxGetDevice)>(dlsym(lib, "cuCtxGetDevice"));
+        p_cuDeviceGet = reinterpret_cast<decltype(p_cuDeviceGet)>(dlsym(lib, "cuDeviceGet"));
+        p_cuDeviceGetAttribute = reinterpret_cast<decltype(p_cuDeviceGetAttribute)>(dlsym(lib, "cuDeviceGetAttribute"));
+        p_cuMemGetAllocationGranularity = reinterpret_cast<decltype(p_cuMemGetAllocationGranularity)>(dlsym(lib, "cuMemGetAllocationGranularity"));
+        p_cuMemCreate = reinterpret_cast<decltype(p_cuMemCreate)>(dlsym(lib, "cuMemCreate"));
+        p_cuMemRelease = reinterpret_cast<decltype(p_cuMemRelease)>(dlsym(lib, "cuMemRelease"));
+        p_cuMemAddressReserve = reinterpret_cast<decltype(p_cuMemAddressReserve)>(dlsym(lib, "cuMemAddressReserve"));
+        p_cuMemAddressFree = reinterpret_cast<decltype(p_cuMemAddressFree)>(dlsym(lib, "cuMemAddressFree"));
+        p_cuMemMap = reinterpret_cast<decltype(p_cuMemMap)>(dlsym(lib, "cuMemMap"));
+        p_cuMemUnmap = reinterpret_cast<decltype(p_cuMemUnmap)>(dlsym(lib, "cuMemUnmap"));
+        p_cuMemSetAccess = reinterpret_cast<decltype(p_cuMemSetAccess)>(dlsym(lib, "cuMemSetAccess"));
+        p_cuMemExportToShareableHandle = reinterpret_cast<decltype(p_cuMemExportToShareableHandle)>(dlsym(lib, "cuMemExportToShareableHandle"));
+        p_cuMemImportFromShareableHandle = reinterpret_cast<decltype(p_cuMemImportFromShareableHandle)>(dlsym(lib, "cuMemImportFromShareableHandle"));
+
+        ready = (p_cuCtxGetDevice != nullptr &&
+                 p_cuDeviceGet != nullptr &&
+                 p_cuDeviceGetAttribute != nullptr &&
+                 p_cuMemGetAllocationGranularity != nullptr &&
+                 p_cuMemCreate != nullptr &&
+                 p_cuMemRelease != nullptr &&
+                 p_cuMemAddressReserve != nullptr &&
+                 p_cuMemAddressFree != nullptr &&
+                 p_cuMemMap != nullptr &&
+                 p_cuMemUnmap != nullptr &&
+                 p_cuMemSetAccess != nullptr &&
+                 p_cuMemExportToShareableHandle != nullptr &&
+                 p_cuMemImportFromShareableHandle != nullptr);
+    }
+
+    static const CudaDriverAPI& get() {
+        static const CudaDriverAPI api;
+        return api;
+    }
+
+    std::string error_string(CUresult err) const {
+        const char* msg = nullptr;
+        if (p_cuGetErrorString != nullptr && p_cuGetErrorString(err, &msg) == CUDA_SUCCESS && msg != nullptr)
+            return std::string(msg);
+        return std::string("CUresult=") + std::to_string(static_cast<int>(err));
+    }
+};
+
+#define CUDA_DRIVER_CHECK(cmd) \
+do { \
+    CUresult __cu_err = (cmd); \
+    if (__cu_err != CUDA_SUCCESS) { \
+        throw EPException("CUDA Driver", __FILE__, __LINE__, CudaDriverAPI::get().error_string(__cu_err)); \
+    } \
+} while (0)
+
+bool try_alloc_fabric_nvl(int device_id,
+                          size_t requested_bytes,
+                          bool force_fabric,
+                          void** out_ptr,
+                          CUmemGenericAllocationHandle* out_alloc_handle,
+                          size_t* out_alloc_bytes,
+                          CUmemFabricHandle* out_fabric_handle) {
+    const auto& api = CudaDriverAPI::get();
+    if (!api.ready) {
+        if (force_fabric)
+            throw EPException("CUDA Driver", __FILE__, __LINE__, "libcuda.so.1 VMM fabric APIs unavailable");
+        return false;
+    }
+
+    CUdevice cu_dev = 0;
+    CUresult res = api.p_cuCtxGetDevice(&cu_dev);
+    if (res != CUDA_SUCCESS) {
+        res = api.p_cuDeviceGet(&cu_dev, device_id);
+        if (res != CUDA_SUCCESS) {
+            if (force_fabric)
+                CUDA_DRIVER_CHECK(res);
+            return false;
+        }
+    }
+
+    int fabric_supported = 0;
+    res = api.p_cuDeviceGetAttribute(&fabric_supported, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, cu_dev);
+    if (res != CUDA_SUCCESS || !fabric_supported) {
+        if (force_fabric) {
+            if (res != CUDA_SUCCESS)
+                CUDA_DRIVER_CHECK(res);
+            throw EPException("CUDA Driver", __FILE__, __LINE__, "CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED is 0");
+        }
+        return false;
+    }
+
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = cu_dev;
+    prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_FABRIC;
+
+    size_t granularity = 0;
+    res = api.p_cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+    if (res != CUDA_SUCCESS || granularity == 0) {
+        if (force_fabric)
+            CUDA_DRIVER_CHECK(res);
+        return false;
+    }
+    const size_t aligned_bytes = ((requested_bytes + granularity - 1) / granularity) * granularity;
+
+    CUmemGenericAllocationHandle alloc_handle = 0;
+    res = api.p_cuMemCreate(&alloc_handle, aligned_bytes, &prop, 0);
+    if (res != CUDA_SUCCESS) {
+        if (force_fabric)
+            CUDA_DRIVER_CHECK(res);
+        return false;
+    }
+
+    CUdeviceptr dptr = 0;
+    res = api.p_cuMemAddressReserve(&dptr, aligned_bytes, granularity, 0, 0);
+    if (res != CUDA_SUCCESS) {
+        api.p_cuMemRelease(alloc_handle);
+        if (force_fabric)
+            CUDA_DRIVER_CHECK(res);
+        return false;
+    }
+
+    res = api.p_cuMemMap(dptr, aligned_bytes, 0, alloc_handle, 0);
+    if (res != CUDA_SUCCESS) {
+        api.p_cuMemAddressFree(dptr, aligned_bytes);
+        api.p_cuMemRelease(alloc_handle);
+        if (force_fabric)
+            CUDA_DRIVER_CHECK(res);
+        return false;
+    }
+
+    CUmemAccessDesc access_desc = {};
+    access_desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access_desc.location.id = cu_dev;
+    access_desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    res = api.p_cuMemSetAccess(dptr, aligned_bytes, &access_desc, 1);
+    if (res != CUDA_SUCCESS) {
+        api.p_cuMemUnmap(dptr, aligned_bytes);
+        api.p_cuMemAddressFree(dptr, aligned_bytes);
+        api.p_cuMemRelease(alloc_handle);
+        if (force_fabric)
+            CUDA_DRIVER_CHECK(res);
+        return false;
+    }
+
+    CUmemFabricHandle fabric_handle = {};
+    res = api.p_cuMemExportToShareableHandle(&fabric_handle, alloc_handle, CU_MEM_HANDLE_TYPE_FABRIC, 0);
+    if (res != CUDA_SUCCESS) {
+        api.p_cuMemUnmap(dptr, aligned_bytes);
+        api.p_cuMemAddressFree(dptr, aligned_bytes);
+        api.p_cuMemRelease(alloc_handle);
+        if (force_fabric)
+            CUDA_DRIVER_CHECK(res);
+        return false;
+    }
+
+    *out_ptr = reinterpret_cast<void*>(dptr);
+    *out_alloc_handle = alloc_handle;
+    *out_alloc_bytes = aligned_bytes;
+    *out_fabric_handle = fabric_handle;
+    return true;
+}
+
+void free_fabric_nvl(void* ptr, size_t alloc_bytes, CUmemGenericAllocationHandle alloc_handle) {
+    const auto& api = CudaDriverAPI::get();
+    EP_HOST_ASSERT(api.ready);
+    CUDA_DRIVER_CHECK(api.p_cuMemUnmap(reinterpret_cast<CUdeviceptr>(ptr), alloc_bytes));
+    CUDA_DRIVER_CHECK(api.p_cuMemAddressFree(reinterpret_cast<CUdeviceptr>(ptr), alloc_bytes));
+    CUDA_DRIVER_CHECK(api.p_cuMemRelease(alloc_handle));
+}
+#endif
+
+} // namespace
 
 Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_bytes, bool low_latency_mode, bool explicitly_destroy):
         rank(rank), num_ranks(num_ranks),
@@ -45,9 +245,58 @@ Buffer::Buffer(int rank, int num_ranks, int64_t num_nvl_bytes, int64_t num_rdma_
     num_device_sms = device_prop.multiProcessorCount;
 
     if (num_nvl_bytes > 0) {
-        // Local IPC: alloc local memory and set local IPC handles
-        CUDA_CHECK(cudaMalloc(&buffer_ptrs[nvl_rank], num_nvl_bytes + barrier_signal_bytes + buffer_ptr_bytes + barrier_signal_ptr_bytes));
-        CUDA_CHECK(cudaIpcGetMemHandle(&ipc_handles[nvl_rank], buffer_ptrs[nvl_rank]));
+        const size_t total_nvl_bytes = static_cast<size_t>(
+            num_nvl_bytes + barrier_signal_bytes + buffer_ptr_bytes + barrier_signal_ptr_bytes);
+        std::memset(&ipc_handles[nvl_rank], 0, sizeof(NvlMemHandle));
+        ipc_handles[nvl_rank].magic = kNvlMemHandleMagic;
+
+        bool try_fabric = true;
+        bool force_fabric = false;
+        if (const char* env_val = std::getenv("DEEP_EP_USE_FABRIC")) {
+            std::string mode(env_val);
+            if (mode == "0" || mode == "false" || mode == "FALSE" || mode == "off" || mode == "OFF") {
+                try_fabric = false;
+            } else if (mode == "1" || mode == "true" || mode == "TRUE" || mode == "on" || mode == "ON") {
+                try_fabric = true;
+                force_fabric = true;
+            }
+        }
+
+        // Prefer CUDA VMM Fabric handles when available (required for multi-node NVLink / MNNVL
+        // cliques such as 2x4 GB300); cleanly fall back to cudaMalloc + cudaIpcGetMemHandle otherwise.
+        bool allocated_fabric = false;
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 12030)
+        if (try_fabric) {
+            CUmemGenericAllocationHandle alloc_handle = 0;
+            size_t aligned_bytes = 0;
+            CUmemFabricHandle fabric_handle = {};
+            allocated_fabric = try_alloc_fabric_nvl(
+                device_id, total_nvl_bytes, force_fabric,
+                &buffer_ptrs[nvl_rank], &alloc_handle, &aligned_bytes, &fabric_handle);
+            if (allocated_fabric) {
+                use_fabric_mem = true;
+                peer_is_fabric[nvl_rank] = true;
+                fabric_alloc_handles[nvl_rank] = alloc_handle;
+                fabric_alloc_bytes[nvl_rank] = aligned_bytes;
+                ipc_handles[nvl_rank].is_fabric = 1;
+                ipc_handles[nvl_rank].alloc_bytes = static_cast<uint64_t>(aligned_bytes);
+                ipc_handles[nvl_rank].data.cu_fabric = fabric_handle;
+            }
+        }
+#else
+        if (force_fabric) {
+            throw EPException("CUDA Driver", __FILE__, __LINE__, "DEEP_EP_USE_FABRIC=1 requires CUDA >= 12.3");
+        }
+#endif
+        if (!allocated_fabric) {
+            use_fabric_mem = false;
+            peer_is_fabric[nvl_rank] = false;
+            CUDA_CHECK(cudaMalloc(&buffer_ptrs[nvl_rank], total_nvl_bytes));
+            CUDA_CHECK(cudaIpcGetMemHandle(&ipc_handles[nvl_rank].data.cuda_ipc, buffer_ptrs[nvl_rank]));
+            ipc_handles[nvl_rank].is_fabric = 0;
+            ipc_handles[nvl_rank].alloc_bytes = static_cast<uint64_t>(total_nvl_bytes);
+        }
+
         buffer_ptrs_gpu = reinterpret_cast<void**>(static_cast<uint8_t*>(buffer_ptrs[nvl_rank]) + num_nvl_bytes + barrier_signal_bytes);
 
         // Set barrier signals
@@ -98,6 +347,10 @@ bool Buffer::is_internode_available() const {
     return is_available() and num_ranks > NUM_MAX_NVL_PEERS;
 }
 
+bool Buffer::is_fabric_mem_enabled() const {
+    return use_fabric_mem;
+}
+
 int Buffer::get_num_rdma_ranks() const {
     return num_rdma_ranks;
 }
@@ -115,7 +368,7 @@ int Buffer::get_local_device_id() const {
 }
 
 pybind11::bytearray Buffer::get_local_ipc_handle() const {
-    return {ipc_handles[nvl_rank].reserved, CUDA_IPC_HANDLE_SIZE};
+    return {reinterpret_cast<const char*>(&ipc_handles[nvl_rank]), sizeof(NvlMemHandle)};
 }
 
 pybind11::bytearray Buffer::get_local_nvshmem_unique_id() const {
@@ -147,18 +400,35 @@ void Buffer::destroy() {
     CUDA_CHECK(cudaDeviceSynchronize());
 
     if (num_nvl_bytes > 0) {
-        // Barrier
-        intranode::barrier(barrier_signal_ptrs_gpu, nvl_rank, num_nvl_ranks, comm_stream);
-        CUDA_CHECK(cudaDeviceSynchronize());
-
-        // Close remote IPC
+        // Barrier (only when sync() completed across all NVL ranks)
         if (is_available()) {
-            for (int i = 0; i < num_nvl_ranks; ++ i) if (i != nvl_rank)
-                CUDA_CHECK(cudaIpcCloseMemHandle(buffer_ptrs[i]));
+            intranode::barrier(barrier_signal_ptrs_gpu, nvl_rank, num_nvl_ranks, comm_stream);
+            CUDA_CHECK(cudaDeviceSynchronize());
         }
 
-        // Free local buffer and error flag
-        CUDA_CHECK(cudaFree(buffer_ptrs[nvl_rank]));
+        // Close remote IPC / unmap remote fabric handles
+        for (int i = 0; i < num_nvl_ranks; ++ i) if (i != nvl_rank && buffer_ptrs[i] != nullptr) {
+            if (peer_is_fabric[i]) {
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 12030)
+                free_fabric_nvl(buffer_ptrs[i], fabric_alloc_bytes[i], fabric_alloc_handles[i]);
+#endif
+            } else {
+                CUDA_CHECK(cudaIpcCloseMemHandle(buffer_ptrs[i]));
+            }
+            buffer_ptrs[i] = nullptr;
+        }
+
+        // Free local buffer
+        if (buffer_ptrs[nvl_rank] != nullptr) {
+            if (peer_is_fabric[nvl_rank]) {
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 12030)
+                free_fabric_nvl(buffer_ptrs[nvl_rank], fabric_alloc_bytes[nvl_rank], fabric_alloc_handles[nvl_rank]);
+#endif
+            } else {
+                CUDA_CHECK(cudaFree(buffer_ptrs[nvl_rank]));
+            }
+            buffer_ptrs[nvl_rank] = nullptr;
+        }
     }
 
     // Free NVSHMEM
@@ -194,13 +464,44 @@ void Buffer::sync(const std::vector<int> &device_ids,
         for (int i = 0, offset = rdma_rank * num_nvl_ranks; i < num_nvl_ranks; ++ i) {
             EP_HOST_ASSERT(all_gathered_handles[offset + i].has_value());
             auto handle_str = std::string(all_gathered_handles[offset + i].value());
-            EP_HOST_ASSERT(handle_str.size() == CUDA_IPC_HANDLE_SIZE);
+            EP_HOST_ASSERT(handle_str.size() == sizeof(NvlMemHandle));
             if (offset + i != rank) {
-                std::memcpy(ipc_handles[i].reserved, handle_str.c_str(), CUDA_IPC_HANDLE_SIZE);
-                CUDA_CHECK(cudaIpcOpenMemHandle(&buffer_ptrs[i], ipc_handles[i], cudaIpcMemLazyEnablePeerAccess));
+                std::memcpy(&ipc_handles[i], handle_str.c_str(), sizeof(NvlMemHandle));
+                EP_HOST_ASSERT(ipc_handles[i].magic == kNvlMemHandleMagic);
+                if (ipc_handles[i].is_fabric) {
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 12030)
+                    const auto& api = CudaDriverAPI::get();
+                    EP_HOST_ASSERT(api.ready and "CUDA Driver VMM fabric APIs unavailable while importing peer handle");
+                    CUdevice cu_dev = 0;
+                    if (api.p_cuCtxGetDevice(&cu_dev) != CUDA_SUCCESS) {
+                        CUDA_DRIVER_CHECK(api.p_cuDeviceGet(&cu_dev, device_id));
+                    }
+                    CUmemGenericAllocationHandle peer_handle = 0;
+                    CUDA_DRIVER_CHECK(api.p_cuMemImportFromShareableHandle(
+                        &peer_handle, &ipc_handles[i].data.cu_fabric, CU_MEM_HANDLE_TYPE_FABRIC));
+                    const size_t map_bytes = static_cast<size_t>(ipc_handles[i].alloc_bytes);
+                    CUdeviceptr dptr = 0;
+                    CUDA_DRIVER_CHECK(api.p_cuMemAddressReserve(&dptr, map_bytes, 0, 0, 0));
+                    CUDA_DRIVER_CHECK(api.p_cuMemMap(dptr, map_bytes, 0, peer_handle, 0));
+                    CUmemAccessDesc access_desc = {};
+                    access_desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                    access_desc.location.id = cu_dev;
+                    access_desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                    CUDA_DRIVER_CHECK(api.p_cuMemSetAccess(dptr, map_bytes, &access_desc, 1));
+                    buffer_ptrs[i] = reinterpret_cast<void*>(dptr);
+                    fabric_alloc_handles[i] = peer_handle;
+                    fabric_alloc_bytes[i] = map_bytes;
+                    peer_is_fabric[i] = true;
+#else
+                    EP_HOST_ASSERT(false and "Peer exported CUDA Fabric memory handle, but DeepEP was compiled with CUDA < 12.3");
+#endif
+                } else {
+                    CUDA_CHECK(cudaIpcOpenMemHandle(&buffer_ptrs[i], ipc_handles[i].data.cuda_ipc, cudaIpcMemLazyEnablePeerAccess));
+                    peer_is_fabric[i] = false;
+                }
                 barrier_signal_ptrs[i] = reinterpret_cast<int*>(static_cast<uint8_t*>(buffer_ptrs[i]) + num_nvl_bytes);
             } else {
-                EP_HOST_ASSERT(std::memcmp(ipc_handles[i].reserved, handle_str.c_str(), CUDA_IPC_HANDLE_SIZE) == 0);
+                EP_HOST_ASSERT(std::memcmp(&ipc_handles[i], handle_str.c_str(), sizeof(NvlMemHandle)) == 0);
             }
         }
 
@@ -1419,6 +1720,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     pybind11::class_<deep_ep::Buffer>(m, "Buffer")
         .def(pybind11::init<int, int, int64_t, int64_t, bool, bool>())
         .def("is_available", &deep_ep::Buffer::is_available)
+        .def("is_fabric_mem_enabled", &deep_ep::Buffer::is_fabric_mem_enabled)
         .def("get_num_rdma_ranks", &deep_ep::Buffer::get_num_rdma_ranks)
         .def("get_rdma_rank", &deep_ep::Buffer::get_rdma_rank)
         .def("get_root_rdma_rank", &deep_ep::Buffer::get_root_rdma_rank)

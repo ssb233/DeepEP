@@ -135,6 +135,10 @@ class Buffer:
         self.runtime.destroy()
         self.runtime = None
 
+    def is_fabric_mem_enabled(self) -> bool:
+        """Return whether the NVL buffer is backed by CUDA VMM Fabric memory (MNNVL)."""
+        return self.runtime is not None and bool(self.runtime.is_fabric_mem_enabled())
+
 
     @staticmethod
     def is_sm90_compiled():

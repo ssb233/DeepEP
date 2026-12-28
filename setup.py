@@ -42,7 +42,7 @@ if __name__ == '__main__':
         include_dirs.append('/usr/local/cuda/include/cccl')
     library_dirs = []
     nvcc_dlink = []
-    extra_link_args = []
+    extra_link_args = ['-ldl']
 
     # NVSHMEM flags
     if disable_nvshmem:
